@@ -231,33 +231,35 @@ async def test_sync_call_that_hangs_falls_back_at_the_deadline(settings: Setting
 # ── /v1/chat: same deadline and fallback as every other path ─────────
 
 
-def _patch_chat_llm(side_effect):
-    """Patch acompletion wherever /v1/chat might call it from."""
-    mock = AsyncMock(side_effect=side_effect)
-    return mock, (
-        patch("koleslaw_api.services.llm.acompletion", new=mock),
-        patch("koleslaw_api.routes.chat.acompletion", new=mock, create=True),
-    )
-
-
-@_RED_CHAT
 @pytest.mark.asyncio
 async def test_chat_stream_falls_back_when_the_local_tier_hangs(client: AsyncClient) -> None:
-    mock, (p1, p2) = _patch_chat_llm(_local_hangs)
-    with p1, p2:
+    with (
+        patch("koleslaw_api.services.llm.acompletion", new=AsyncMock(side_effect=_local_hangs)) as mock,
+        patch("koleslaw_api.routes.chat.log_usage", new_callable=AsyncMock) as usage,
+    ):
         async with asyncio.timeout(GUARD):
             response = await client.post("/v1/chat", json={"messages": [{"role": "user", "content": "Hello"}]})
     assert response.status_code == 200
     assert "Cloud answer" in response.text
     assert response.text.strip().endswith("data: [DONE]")
     assert mock.call_args_list[-1].kwargs["model"] == FALLBACK
+    # Usage is charged to the model that answered, not the one requested.
+    assert usage.call_args.args[2] == FALLBACK
 
 
-@_RED_CHAT
+@pytest.mark.asyncio
+async def test_chat_stream_reports_a_dead_backend_without_hanging(client: AsyncClient) -> None:
+    with patch("koleslaw_api.services.llm.acompletion", new=AsyncMock(side_effect=_hang)):
+        async with asyncio.timeout(GUARD):
+            response = await client.post("/v1/chat", json={"messages": [{"role": "user", "content": "Hello"}]})
+    assert response.status_code == 200
+    assert "temporarily unavailable" in response.text
+    assert response.text.strip().endswith("data: [DONE]")
+
+
 @pytest.mark.asyncio
 async def test_chat_upload_falls_back_when_the_local_tier_hangs(client: AsyncClient) -> None:
-    mock, (p1, p2) = _patch_chat_llm(_local_hangs)
-    with p1, p2:
+    with patch("koleslaw_api.services.llm.acompletion", new=AsyncMock(side_effect=_local_hangs)) as mock:
         async with asyncio.timeout(GUARD):
             response = await client.post(
                 "/v1/chat/upload",
@@ -269,13 +271,12 @@ async def test_chat_upload_falls_back_when_the_local_tier_hangs(client: AsyncCli
     assert mock.call_args_list[-1].kwargs["model"] == FALLBACK
 
 
-@_RED_CHAT
 @pytest.mark.asyncio
 async def test_chat_sync_falls_back_when_the_local_tier_hangs(client: AsyncClient) -> None:
-    mock, (p1, p2) = _patch_chat_llm(_local_hangs)
-    with p1, p2:
+    with patch("koleslaw_api.services.llm.acompletion", new=AsyncMock(side_effect=_local_hangs)) as mock:
         async with asyncio.timeout(GUARD):
             response = await client.post("/v1/chat/sync", json={"messages": [{"role": "user", "content": "Hello"}]})
     assert response.status_code == 200
     assert response.json()["model_used"] == FALLBACK
     assert response.json()["message"]["content"] == "Cloud answer"
+    assert mock.call_args_list[-1].kwargs["timeout"] == DEADLINE

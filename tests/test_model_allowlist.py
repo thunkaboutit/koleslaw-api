@@ -143,7 +143,7 @@ async def test_chat_sync_allows_and_forwards_resolved_model(client: AsyncClient,
     resp.choices[0].message.content = "hello there"
     resp.usage.prompt_tokens = 5
     resp.usage.completion_tokens = 7
-    with patch("koleslaw_api.routes.chat.acompletion", new_callable=AsyncMock) as mock_llm:
+    with patch("koleslaw_api.services.llm.acompletion", new_callable=AsyncMock) as mock_llm:
         mock_llm.return_value = resp
         response = await client.post(
             "/v1/chat/sync",

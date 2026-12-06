@@ -71,7 +71,7 @@ async def test_enhance_stream_shape(client: AsyncClient) -> None:
 
 @pytest.mark.asyncio
 async def test_chat_stream_shape_for_old_ui(client: AsyncClient) -> None:
-    with patch("koleslaw_api.routes.chat.acompletion", new_callable=AsyncMock) as mock_llm:
+    with patch("koleslaw_api.services.llm.acompletion", new_callable=AsyncMock) as mock_llm:
         mock_llm.return_value = _stream(
             _chunk(reasoning="Let me think"),
             _chunk(reasoning=" about this..."),

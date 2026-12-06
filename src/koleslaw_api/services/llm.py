@@ -183,6 +183,9 @@ def user_facing_llm_error(exc: Exception) -> str:
     body, and put in the error field of every LLMServiceError response. Full
     detail still goes to the log; only this string leaves the process.
     """
+    if isinstance(exc, LLMServiceError):
+        # Already mapped from the provider error and already sanitised.
+        return str(exc)
     if isinstance(exc, litellm.ContextWindowExceededError):
         return "That request is too large for the model. Try shortening it or removing an attachment."
     if isinstance(exc, litellm.RateLimitError):
