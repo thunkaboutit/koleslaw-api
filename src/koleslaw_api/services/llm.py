@@ -1,7 +1,10 @@
+import asyncio
+import contextlib
 import logging
 import os
 import re
-from collections.abc import AsyncGenerator, AsyncIterable, Callable, Iterable
+from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Callable, Iterable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
 
@@ -286,6 +289,46 @@ async def split_completion_stream(response: AsyncIterable[Any]) -> AsyncGenerato
         yield StreamDelta(part.kind, part.text)
 
 
+@asynccontextmanager
+async def deadline(seconds: float, model: str, waiting_for: str) -> AsyncIterator[None]:
+    """A hard ``asyncio`` deadline that fails as an availability error.
+
+    The overrun is raised as ``litellm.Timeout`` so the fallback logic treats
+    it exactly like a timeout LiteLLM noticed itself.
+    """
+    try:
+        async with asyncio.timeout(seconds):
+            yield
+    except TimeoutError as exc:
+        raise litellm.Timeout(
+            message=f"No {waiting_for} from {model} within {seconds:g}s",
+            model=model,
+            llm_provider=model.split("/", 1)[0],
+        ) from exc
+
+
+# Marks a stream that ended before its first chunk.
+_END: Any = object()
+
+
+async def _resume(first: Any, rest: AsyncIterator[Any]) -> AsyncGenerator[Any, None]:
+    """The stream again, starting with the chunk already read off it."""
+    if first is _END:
+        return
+    yield first
+    async for chunk in rest:
+        yield chunk
+
+
+async def _close_quietly(response: Any) -> None:
+    """Release an abandoned stream's connection.  Best effort."""
+    aclose = getattr(response, "aclose", None)
+    if aclose is None:
+        return
+    with contextlib.suppress(Exception):
+        await aclose()
+
+
 class LLMService:
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
@@ -394,34 +437,10 @@ class LLMService:
         return LLMServiceError(message, "llm_error", detail=type(exc).__name__)
 
     async def enhance(self, request: EnhanceRequest, resolved_type: str | None = None) -> EnhanceResponse:
-        model = self._resolve_model(request)
         resolved = resolved_type or self.resolve_enhancement_type(request)
-        # The sync path gets no bytes until the whole generation is done, so
-        # this timeout covers queue wait + generation. A local-tier timeout
-        # raises before any byte reaches the caller — the availability
-        # fallback below turns it into a fast cloud answer, and Ollama drops
-        # the abandoned request from its queue on disconnect.
-        timeout = self._settings.llm_sync_timeout_seconds
-        try:
-            response = await acompletion(
-                model=model,
-                messages=self._build_messages(request, resolved, model),
-                timeout=timeout,
-                num_retries=self._primary_retries(model),
-            )
-        except Exception as exc:
-            model = self._fall_back_or_raise(model, exc)
-            try:
-                response = await acompletion(
-                    model=model,
-                    messages=self._build_messages(request, resolved, model),
-                    timeout=timeout,
-                    num_retries=3,
-                )
-            except Exception as fallback_exc:
-                self._log_llm_error(fallback_exc, model)
-                raise self._map_exception(fallback_exc) from fallback_exc
-
+        model, response = await self.complete_messages(
+            lambda model: self._build_messages(request, resolved, model), self._resolve_model(request)
+        )
         return EnhanceResponse(
             # Reasoning is never part of a one-shot answer (Chrome, hook, MCP).
             enhanced_prompt=split_reasoning(response.choices[0].message.content).text,
@@ -431,6 +450,36 @@ class LLMService:
                 output_tokens=response.usage.completion_tokens,
             ),
         )
+
+    async def complete_messages(self, build_messages: MessagesBuilder, model: str) -> tuple[str, Any]:
+        """One non-streaming completion on ``model``, falling back on failure.
+
+        Returns the model that answered and LiteLLM's response.  The sync
+        path gets no bytes until the whole generation is done, so the sync
+        timeout is a hard deadline on queue wait + generation, enforced here
+        rather than left to LiteLLM.  A local-tier timeout raises before any
+        byte reaches the caller; the fallback turns it into a cloud answer,
+        and Ollama drops the abandoned request from its queue on disconnect.
+        """
+        try:
+            return model, await self._complete(build_messages, model, self._primary_retries(model))
+        except Exception as exc:
+            model = self._fall_back_or_raise(model, exc)
+        try:
+            return model, await self._complete(build_messages, model, 3)
+        except Exception as exc:
+            self._log_llm_error(exc, model)
+            raise self._map_exception(exc) from exc
+
+    async def _complete(self, build_messages: MessagesBuilder, model: str, retries: int) -> Any:
+        timeout = self._settings.llm_sync_timeout_seconds
+        async with deadline(timeout, model, "a response"):
+            return await acompletion(
+                model=model,
+                messages=build_messages(model),
+                timeout=timeout,
+                num_retries=retries,
+            )
 
     async def enhance_stream(
         self, request: EnhanceRequest, resolved_type: str | None = None
@@ -450,38 +499,45 @@ class LLMService:
         gets input shaped for it.  A failure while the stream is being read
         is raised as ``LLMServiceError``; it cannot fall back without
         duplicating output.
+
+        The stream timeout is a hard deadline on everything up to the first
+        chunk: LiteLLM's thread-pool hop, connection setup, Ollama's queue
+        (it sends nothing until a slot frees) and the first token.  LiteLLM's
+        own ``timeout=`` is per socket operation and covers none of the time
+        spent before its request starts, so it alone let requests hang for
+        minutes in the 2026-11-17 outage.  After the first chunk the deadline
+        is off: an active generation streams far more often than the ceiling
+        and is never cut off.  See also OLLAMA_MAX_QUEUE on the instance,
+        which 503s excess queue depth instantly for the same reason.
         """
-        # Streaming timeouts are between-read, not total-duration: this caps
-        # how long a request may sit in Ollama's queue waiting for its first
-        # token (the server sends nothing until a slot frees), while an
-        # active generation streams tokens far more often than the ceiling
-        # and is never cut off. Ollama serves one request at a time, so under
-        # a burst this is what turns "hang for minutes" into "cloud fallback
-        # in seconds". See also OLLAMA_MAX_QUEUE on the instance, which
-        # 503s excess queue depth instantly for the same reason.
-        timeout = self._settings.llm_stream_timeout_seconds
         try:
-            response = await acompletion(
-                model=model,
-                messages=build_messages(model),
-                stream=True,
-                timeout=timeout,
-                num_retries=self._primary_retries(model),
-            )
+            return await self._open_stream(build_messages, model, self._primary_retries(model))
         except Exception as exc:
             model = self._fall_back_or_raise(model, exc)
-            try:
+        try:
+            return await self._open_stream(build_messages, model, 3)
+        except Exception as exc:
+            self._log_llm_error(exc, model)
+            raise self._map_exception(exc) from exc
+
+    async def _open_stream(self, build_messages: MessagesBuilder, model: str, retries: int) -> ModelStream:
+        timeout = self._settings.llm_stream_timeout_seconds
+        response: Any = None
+        try:
+            async with deadline(timeout, model, "a first chunk"):
                 response = await acompletion(
                     model=model,
                     messages=build_messages(model),
                     stream=True,
                     timeout=timeout,
-                    num_retries=3,
+                    num_retries=retries,
                 )
-            except Exception as fallback_exc:
-                self._log_llm_error(fallback_exc, model)
-                raise self._map_exception(fallback_exc) from fallback_exc
-        return ModelStream(model, self._read_stream(response, model))
+                chunks = aiter(response)
+                first = await anext(chunks, _END)
+        except BaseException:
+            await _close_quietly(response)
+            raise
+        return ModelStream(model, self._read_stream(_resume(first, chunks), model))
 
     async def _read_stream(self, response: AsyncIterable[Any], model: str) -> AsyncGenerator[StreamDelta, None]:
         try:

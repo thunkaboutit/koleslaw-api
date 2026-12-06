@@ -140,7 +140,6 @@ async def test_local_completion_makes_no_blocking_model_info_call(settings: Sett
 # ── Streams: a hard deadline to the first chunk ──────────────────────
 
 
-@_RED_DEADLINE
 @pytest.mark.asyncio
 async def test_stream_open_that_hangs_falls_back_at_the_deadline(settings: Settings) -> None:
     """The open itself never returns (thread pool wait, connect, queue)."""
@@ -154,7 +153,6 @@ async def test_stream_open_that_hangs_falls_back_at_the_deadline(settings: Setti
     assert time.monotonic() - start < DEADLINE * 5
 
 
-@_RED_DEADLINE
 @pytest.mark.asyncio
 async def test_stream_first_chunk_that_never_arrives_falls_back(settings: Settings) -> None:
     """The stream opens but no token ever comes: still before the first byte."""
@@ -172,7 +170,6 @@ async def test_stream_first_chunk_that_never_arrives_falls_back(settings: Settin
     assert text == "Cloud answer"
 
 
-@_RED_DEADLINE
 @pytest.mark.asyncio
 async def test_fallback_that_hangs_raises_at_the_deadline(settings: Settings) -> None:
     """Both tiers dead: a bounded error, not a hang."""
@@ -220,7 +217,6 @@ async def test_empty_stream_is_not_a_failure(settings: Settings) -> None:
 # ── Sync: a hard deadline on the whole call ──────────────────────────
 
 
-@_RED_DEADLINE
 @pytest.mark.asyncio
 async def test_sync_call_that_hangs_falls_back_at_the_deadline(settings: Settings) -> None:
     service = _service(settings)
