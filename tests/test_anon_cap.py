@@ -6,6 +6,7 @@ import pytest
 from httpx import AsyncClient
 from starlette.requests import Request
 
+from koleslaw_api.config import Settings
 from koleslaw_api.services.auth import get_client_ip
 
 # The portal playground key baked into the web bundle. Its sha256 is the
@@ -114,3 +115,48 @@ async def test_no_auth_header_skips_cap(client: AsyncClient, mock_redis: AsyncMo
     response = await client.post("/v1/enhance/sync", json={"prompt": "Write a poem"})
     assert response.status_code == 200
     mock_redis.pipeline.assert_not_called()
+
+
+# The cap is an ops knob: a room behind one venue NAT shares a single counter,
+# so raising ANON_DAILY_LIMIT on the ECS task must work with no code change,
+# and dropping the variable again must restore the stock cap.
+
+
+def test_anon_daily_limit_defaults_to_ten(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("ANON_DAILY_LIMIT", raising=False)
+    assert Settings(_env_file=None).anon_daily_limit == 10
+
+
+def test_anon_daily_limit_reads_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ANON_DAILY_LIMIT", "300")
+    assert Settings(_env_file=None).anon_daily_limit == 300
+
+
+@pytest.mark.asyncio
+async def test_raised_limit_admits_past_the_stock_cap(
+    client: AsyncClient, mock_redis: AsyncMock, settings: Settings
+) -> None:
+    settings.anon_daily_limit = 300
+    _arm_pipeline(mock_redis, count=11)
+    mock_redis.get = AsyncMock(return_value="cached result")
+    response = await client.post(
+        "/v1/enhance/sync",
+        json={"prompt": "Write a poem"},
+        headers={"Authorization": f"Bearer {PUBLIC_KEY}", "CF-Connecting-IP": "203.0.113.7"},
+    )
+    assert response.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_raised_limit_still_caps_and_names_the_limit(
+    client: AsyncClient, mock_redis: AsyncMock, settings: Settings
+) -> None:
+    settings.anon_daily_limit = 300
+    _arm_pipeline(mock_redis, count=301)
+    response = await client.post(
+        "/v1/enhance/sync",
+        json={"prompt": "Write a poem"},
+        headers={"Authorization": f"Bearer {PUBLIC_KEY}", "CF-Connecting-IP": "203.0.113.7"},
+    )
+    assert response.status_code == 429
+    assert "300 requests/day" in response.json()["detail"]
