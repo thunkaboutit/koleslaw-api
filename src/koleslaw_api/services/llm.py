@@ -1,7 +1,7 @@
 import logging
 import os
 import re
-from collections.abc import AsyncGenerator, AsyncIterable, Callable
+from collections.abc import AsyncGenerator, AsyncIterable, Callable, Iterable
 from dataclasses import dataclass
 from typing import Any
 
@@ -206,6 +206,31 @@ def is_local_model(model: str) -> bool:
     return model.startswith("ollama_chat/")
 
 
+def register_local_models(models: Iterable[str]) -> None:
+    """Tell LiteLLM about our served Ollama tags so it never looks them up.
+
+    For an ``ollama_chat/*`` model missing from its cost map, LiteLLM's
+    ``completion()`` asks the server for model info with a blocking
+    ``POST /api/show`` on a worker thread from the default executor, bounded
+    only by LiteLLM's 6000 s request timeout and the OS connect limit (over a
+    minute against an address that drops SYNs).  None of that counts against
+    ``timeout=``, and a few stuck
+    lookups fill the pool that every other LiteLLM call (the cloud fallback
+    included) queues on.  In the 2026-11-17 outage this held requests for
+    minutes before their 30 s stream timeout even started.  The lookup only
+    fills in token costs (ours are zero) and tool-calling support (unused).
+    """
+    entry = {
+        "litellm_provider": "ollama_chat",
+        "mode": "chat",
+        "input_cost_per_token": 0.0,
+        "output_cost_per_token": 0.0,
+    }
+    local = {m: dict(entry) for m in models if is_local_model(m)}
+    if local:
+        litellm.register_model(local)
+
+
 def with_context(content: str, context: str | None) -> str:
     """A user turn for a local model, with the caller's context appended."""
     if not context:
@@ -269,6 +294,7 @@ class LLMService:
         if settings.openai_api_key:
             os.environ["OPENAI_API_KEY"] = settings.openai_api_key.get_secret_value()
         os.environ["OLLAMA_API_BASE"] = settings.ollama_base_url
+        register_local_models([settings.default_model, *settings.allowed_models])
 
     def _resolve_model(self, request: EnhanceRequest) -> str:
         # Defense in depth: routes validate at the boundary, but the service

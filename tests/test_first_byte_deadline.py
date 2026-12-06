@@ -116,7 +116,6 @@ async def _drain(service: LLMService, model: str = LOCAL) -> tuple[str, str]:
 # ── No blocking model-info lookup ────────────────────────────────────
 
 
-@_RED_MODEL_INFO
 @pytest.mark.asyncio
 @pytest.mark.parametrize("model", [LOCAL, EXTRA_LOCAL])
 async def test_local_completion_makes_no_blocking_model_info_call(settings: Settings, model: str) -> None:
