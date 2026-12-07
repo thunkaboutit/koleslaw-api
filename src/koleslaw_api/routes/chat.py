@@ -8,7 +8,6 @@ import filetype
 import litellm
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import StreamingResponse
-from litellm import acompletion
 from pydantic import ValidationError
 
 from koleslaw_api.prompts.system import get_chat_system_prompt
@@ -16,9 +15,9 @@ from koleslaw_api.schemas.chat import ChatChunk, ChatMessage, ChatRequest, ChatR
 from koleslaw_api.services.auth import get_llm_api_key
 from koleslaw_api.services.llm import (
     SUPPORTED_IMAGE_MIMES,
+    LLMService,
     resolve_allowed_model,
     resolve_attachment_model,
-    split_completion_stream,
     user_facing_llm_error,
 )
 from koleslaw_api.services.reasoning import split_reasoning
@@ -147,16 +146,26 @@ def _build_messages_with_files(
 # ── Streaming helper ─────────────────────────────────────────────────
 
 
-async def _stream_chat(model: str, messages: list[dict], collected: list[str]):
-    """Shared SSE generator used by both endpoints."""
+class _Served:
+    """The model that actually answered, for the usage log after the stream."""
+
+    def __init__(self, model: str) -> None:
+        self.model = model
+
+
+async def _stream_chat(llm: LLMService, served: _Served, messages: list[dict], collected: list[str]):
+    """Shared SSE generator used by both endpoints.
+
+    The stream opens through LLMService, so chat gets the same first-chunk
+    deadline and cloud fallback as enhance and sessions.  It used to call
+    LiteLLM directly with no timeout and no fallback, and hung for minutes
+    when the GPU tier was down.  The same messages go to either model: the
+    chat system prompt is sent to the local model too.
+    """
     try:
-        response = await acompletion(
-            model=model,
-            messages=messages,
-            stream=True,
-            num_retries=3,
-        )
-        async for piece in split_completion_stream(response):
+        stream = await llm.stream_messages(lambda _model: messages, served.model)
+        served.model = stream.model
+        async for piece in stream.deltas:
             if piece.kind == "text":
                 collected.append(piece.text)
             chat_chunk = ChatChunk(delta=piece.text, finish_reason=piece.finish_reason, type=piece.kind)
@@ -181,7 +190,7 @@ async def chat_stream(
     body: ChatRequest,
     api_key_id: uuid.UUID | None = Depends(get_llm_api_key),  # noqa: B008
 ) -> StreamingResponse:
-    model = resolve_allowed_model(body.model, request.app.state.settings)
+    served = _Served(resolve_allowed_model(body.model, request.app.state.settings))
     messages = _build_messages(body)
     collected: list[str] = []
     start = time.monotonic()
@@ -190,15 +199,15 @@ async def chat_stream(
         latency_ms = int((time.monotonic() - start) * 1000)
         full_response = "".join(collected)
         try:
-            input_tokens = litellm.token_counter(model=model, messages=messages)
-            output_tokens = litellm.token_counter(model=model, text=full_response)
+            input_tokens = litellm.token_counter(model=served.model, messages=messages)
+            output_tokens = litellm.token_counter(model=served.model, text=full_response)
         except Exception:
             input_tokens = 0
             output_tokens = 0
         await log_usage(
             request.app.state.db_session_factory,
             api_key_id,
-            model,
+            served.model,
             "chat",
             input_tokens=input_tokens,
             output_tokens=output_tokens,
@@ -207,7 +216,7 @@ async def chat_stream(
         )
 
     response = StreamingResponse(
-        _stream_chat(model, messages, collected),
+        _stream_chat(request.app.state.llm_service, served, messages, collected),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
@@ -264,6 +273,7 @@ async def chat_stream_with_files(
 
     body = ChatRequest(messages=parsed_messages, model=model, context=context)
     llm_messages = _build_messages_with_files(body, file_blocks)
+    served = _Served(resolved_model)
     collected: list[str] = []
     start = time.monotonic()
 
@@ -271,15 +281,15 @@ async def chat_stream_with_files(
         latency_ms = int((time.monotonic() - start) * 1000)
         full_response = "".join(collected)
         try:
-            input_tokens = litellm.token_counter(model=resolved_model, messages=llm_messages)
-            output_tokens = litellm.token_counter(model=resolved_model, text=full_response)
+            input_tokens = litellm.token_counter(model=served.model, messages=llm_messages)
+            output_tokens = litellm.token_counter(model=served.model, text=full_response)
         except Exception:
             input_tokens = 0
             output_tokens = 0
         await log_usage(
             request.app.state.db_session_factory,
             api_key_id,
-            resolved_model,
+            served.model,
             "chat",
             input_tokens=input_tokens,
             output_tokens=output_tokens,
@@ -288,7 +298,7 @@ async def chat_stream_with_files(
         )
 
     response = StreamingResponse(
-        _stream_chat(resolved_model, llm_messages, collected),
+        _stream_chat(request.app.state.llm_service, served, llm_messages, collected),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
@@ -302,14 +312,12 @@ async def chat_sync(
     body: ChatRequest,
     api_key_id: uuid.UUID | None = Depends(get_llm_api_key),  # noqa: B008
 ) -> ChatResponse:
-    model = resolve_allowed_model(body.model, request.app.state.settings)
+    llm: LLMService = request.app.state.llm_service
     messages = _build_messages(body)
 
     start = time.monotonic()
-    response = await acompletion(
-        model=model,
-        messages=messages,
-        num_retries=3,
+    model, response = await llm.complete_messages(
+        lambda _model: messages, resolve_allowed_model(body.model, request.app.state.settings)
     )
     latency_ms = int((time.monotonic() - start) * 1000)
 

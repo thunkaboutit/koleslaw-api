@@ -49,7 +49,7 @@ def _split(events: list[dict]) -> tuple[str, str]:
 
 @pytest.mark.asyncio
 async def test_chat_stream_splits_inline_think_across_chunks(client: AsyncClient) -> None:
-    with patch("koleslaw_api.routes.chat.acompletion", new_callable=AsyncMock) as mock_llm:
+    with patch("koleslaw_api.services.llm.acompletion", new_callable=AsyncMock) as mock_llm:
         mock_llm.return_value = _stream(
             _chunk("<think>"),
             _chunk("Need more info"),
@@ -66,7 +66,7 @@ async def test_chat_stream_splits_inline_think_across_chunks(client: AsyncClient
 
 @pytest.mark.asyncio
 async def test_chat_stream_close_only_tag_is_not_in_text(client: AsyncClient) -> None:
-    with patch("koleslaw_api.routes.chat.acompletion", new_callable=AsyncMock) as mock_llm:
+    with patch("koleslaw_api.services.llm.acompletion", new_callable=AsyncMock) as mock_llm:
         mock_llm.return_value = _stream(_chunk("vague prompt, ask</think>Which framework?"), _chunk(finish="stop"))
         response = await client.post("/v1/chat", json={"messages": [{"role": "user", "content": "Hi"}]})
 
@@ -75,7 +75,7 @@ async def test_chat_stream_close_only_tag_is_not_in_text(client: AsyncClient) ->
 
 @pytest.mark.asyncio
 async def test_chat_stream_finish_rides_on_the_last_text_delta(client: AsyncClient) -> None:
-    with patch("koleslaw_api.routes.chat.acompletion", new_callable=AsyncMock) as mock_llm:
+    with patch("koleslaw_api.services.llm.acompletion", new_callable=AsyncMock) as mock_llm:
         mock_llm.return_value = _stream(_chunk("<think>a</think>b", finish="stop"))
         response = await client.post("/v1/chat", json={"messages": [{"role": "user", "content": "Hi"}]})
 
@@ -87,7 +87,7 @@ async def test_chat_stream_finish_rides_on_the_last_text_delta(client: AsyncClie
 
 @pytest.mark.asyncio
 async def test_chat_sync_drops_inline_reasoning(client: AsyncClient) -> None:
-    with patch("koleslaw_api.routes.chat.acompletion", new_callable=AsyncMock) as mock_llm:
+    with patch("koleslaw_api.services.llm.acompletion", new_callable=AsyncMock) as mock_llm:
         mock_llm.return_value = _completion("<think>plan</think>\n\nAnswer")
         response = await client.post("/v1/chat/sync", json={"messages": [{"role": "user", "content": "Hi"}]})
 

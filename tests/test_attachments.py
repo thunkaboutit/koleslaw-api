@@ -147,7 +147,7 @@ def test_no_fallback_configured_is_a_clear_422() -> None:
 async def test_image_attachment_routes_to_the_vision_model(app, client: AsyncClient) -> None:
     """The regression test for the reported failure."""
     _plan(app, "free")
-    with patch("koleslaw_api.routes.chat.acompletion", new_callable=AsyncMock) as mock_llm:
+    with patch("koleslaw_api.services.llm.acompletion", new_callable=AsyncMock) as mock_llm:
         mock_llm.return_value = _fake_stream()
         response = await client.post(
             "/v1/chat/upload",
@@ -166,7 +166,7 @@ async def test_image_attachment_routes_to_the_vision_model(app, client: AsyncCli
 async def test_two_images_both_reach_the_model(app, client: AsyncClient) -> None:
     """cp's report attached two files; both must survive the routing."""
     _plan(app, "free")
-    with patch("koleslaw_api.routes.chat.acompletion", new_callable=AsyncMock) as mock_llm:
+    with patch("koleslaw_api.services.llm.acompletion", new_callable=AsyncMock) as mock_llm:
         mock_llm.return_value = _fake_stream()
         response = await client.post(
             "/v1/chat/upload",
@@ -188,7 +188,7 @@ async def test_two_images_both_reach_the_model(app, client: AsyncClient) -> None
 async def test_text_attachment_stays_on_the_local_model(app, client: AsyncClient) -> None:
     """No image, no cloud spend: a text file still runs on the self-hosted tier."""
     _plan(app, "free")
-    with patch("koleslaw_api.routes.chat.acompletion", new_callable=AsyncMock) as mock_llm:
+    with patch("koleslaw_api.services.llm.acompletion", new_callable=AsyncMock) as mock_llm:
         mock_llm.return_value = _fake_stream()
         response = await client.post(
             "/v1/chat/upload",
@@ -204,7 +204,7 @@ async def test_text_attachment_stays_on_the_local_model(app, client: AsyncClient
 @pytest.mark.asyncio
 async def test_anonymous_image_upload_is_refused_before_any_llm_call(app, client: AsyncClient) -> None:
     _plan(app, "anonymous")
-    with patch("koleslaw_api.routes.chat.acompletion", new_callable=AsyncMock) as mock_llm:
+    with patch("koleslaw_api.services.llm.acompletion", new_callable=AsyncMock) as mock_llm:
         response = await client.post(
             "/v1/chat/upload",
             headers=AUTH,
@@ -220,7 +220,7 @@ async def test_anonymous_image_upload_is_refused_before_any_llm_call(app, client
 async def test_anonymous_text_upload_still_works(app, client: AsyncClient) -> None:
     """The refusal is scoped to images; the anonymous playground keeps working."""
     _plan(app, "anonymous")
-    with patch("koleslaw_api.routes.chat.acompletion", new_callable=AsyncMock) as mock_llm:
+    with patch("koleslaw_api.services.llm.acompletion", new_callable=AsyncMock) as mock_llm:
         mock_llm.return_value = _fake_stream()
         response = await client.post(
             "/v1/chat/upload",
@@ -236,7 +236,7 @@ async def test_anonymous_text_upload_still_works(app, client: AsyncClient) -> No
 async def test_pdf_is_rejected_with_a_readable_error(app, client: AsyncClient) -> None:
     """It was base64-encoded and shipped before, then failed at the provider."""
     _plan(app, "free")
-    with patch("koleslaw_api.routes.chat.acompletion", new_callable=AsyncMock) as mock_llm:
+    with patch("koleslaw_api.services.llm.acompletion", new_callable=AsyncMock) as mock_llm:
         response = await client.post(
             "/v1/chat/upload",
             headers=AUTH,
@@ -254,7 +254,7 @@ async def test_pdf_is_rejected_with_a_readable_error(app, client: AsyncClient) -
 async def test_usage_is_logged_against_the_model_that_served(app, client: AsyncClient) -> None:
     _plan(app, "free")
     with (
-        patch("koleslaw_api.routes.chat.acompletion", new_callable=AsyncMock) as mock_llm,
+        patch("koleslaw_api.services.llm.acompletion", new_callable=AsyncMock) as mock_llm,
         patch("koleslaw_api.routes.chat.log_usage", new_callable=AsyncMock) as mock_log,
     ):
         mock_llm.return_value = _fake_stream()
@@ -276,7 +276,7 @@ async def test_usage_is_logged_against_the_model_that_served(app, client: AsyncC
 async def test_stream_failure_does_not_leak_provider_text(app, client: AsyncClient) -> None:
     _plan(app, "free")
     boom = litellm.APIConnectionError(message=OLLAMA_400, llm_provider="ollama", model=LOCAL)
-    with patch("koleslaw_api.routes.chat.acompletion", new_callable=AsyncMock) as mock_llm:
+    with patch("koleslaw_api.services.llm.acompletion", new_callable=AsyncMock) as mock_llm:
         mock_llm.side_effect = boom
         response = await client.post("/v1/chat", json={"messages": [{"role": "user", "content": "hi"}]}, headers=AUTH)
 
